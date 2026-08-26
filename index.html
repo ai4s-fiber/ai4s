@@ -5,11 +5,50 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0f8f83" />
     <title>土豆题库 · 独立题库刷题站</title>
-    <link rel="stylesheet" href="styles.css?v=29" />
+    <link rel="stylesheet" href="styles.css?v=30" />
   </head>
-  <body>
+  <body class="auth-pending">
     <div class="ambient ambient-one"></div>
     <div class="ambient ambient-two"></div>
+
+    <section class="auth-view" id="auth-view" aria-labelledby="auth-title">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <span class="brand-mark">土</span>
+          <div><strong>土豆题库</strong><span>保存题库与每一次练习</span></div>
+        </div>
+        <div class="auth-loading" id="auth-loading" role="status">正在连接账号服务…</div>
+        <div class="auth-content" id="auth-content" hidden>
+          <div class="auth-heading">
+            <h1 id="auth-title">登录</h1>
+            <p id="auth-subtitle">继续上一次的刷题进度。</p>
+          </div>
+          <div class="auth-tabs" role="tablist" aria-label="账号操作">
+            <button type="button" id="auth-login-tab" role="tab" aria-selected="true">登录</button>
+            <button type="button" id="auth-register-tab" role="tab" aria-selected="false">注册</button>
+          </div>
+          <form class="auth-form" id="login-form">
+            <label><span>邮箱</span><input id="login-email" type="email" inputmode="email" autocomplete="username" maxlength="254" required /></label>
+            <label><span>密码</span><input id="login-password" type="password" autocomplete="current-password" maxlength="128" required /></label>
+            <button class="primary-button wide" type="submit" id="login-submit">登录</button>
+          </form>
+          <form class="auth-form" id="register-form" hidden>
+            <label><span>个人邮箱</span><input id="register-email" type="email" inputmode="email" autocomplete="email" maxlength="254" required /></label>
+            <label><span>密码</span><input id="register-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required /><small>至少 8 个字符</small></label>
+            <label><span>确认密码</span><input id="register-password-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required /></label>
+            <div class="human-verification" id="human-verification" aria-label="人机验证"></div>
+            <button class="primary-button wide" type="submit" id="registration-code-submit">获取邮箱验证码</button>
+          </form>
+          <form class="auth-form verification-form" id="verification-form" hidden>
+            <button class="auth-back" type="button" id="verification-back">← 修改注册信息</button>
+            <p>验证码已发送到 <strong id="verification-email"></strong></p>
+            <label><span>邮箱验证码</span><input id="verification-code" class="verification-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required /></label>
+            <button class="primary-button wide" type="submit" id="register-submit">确认并创建账号</button>
+          </form>
+          <p class="auth-status" id="auth-status" role="status" aria-live="polite" hidden></p>
+        </div>
+      </div>
+    </section>
 
     <header class="topbar shell">
       <button class="brand" type="button" data-nav="#/banks" aria-label="返回题库列表">
@@ -19,6 +58,8 @@
       <nav class="topnav" aria-label="主要导航">
         <span class="sync-status" id="sync-status" data-state="saving" role="status" aria-live="polite">连接存储</span>
         <button type="button" id="global-wrong-button">错题集 <span id="nav-wrong-count">0</span></button>
+        <span class="account-email" id="account-email"></span>
+        <button type="button" id="logout-button">退出</button>
       </nav>
     </header>
 
@@ -266,6 +307,6 @@ C. 选项三
     </main>
 
     <script src="vendor/markdown-it.umd.min.js?v=15.0.0"></script>
-    <script src="app.js?v=32"></script>
+    <script src="app.js?v=33"></script>
   </body>
 </html>

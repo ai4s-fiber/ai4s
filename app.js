@@ -8,6 +8,7 @@ const SHUFFLE_OPTIONS_KEY = 'tudou-shuffle-options-v1';
 const MOCK_SHUFFLE_QUESTIONS_KEY = 'tudou-mock-shuffle-questions-v1';
 const LAST_PRACTICE_KEY = 'tudou-last-practice-v1';
 const CLOUD_DIRTY_KEY = 'tudou-cloud-dirty-v1';
+const ACCOUNT_STORAGE_KEY = 'tudou-account-v1';
 const BANK_NORMALISATION_VERSION = 3;
 const AUTO_NEXT_DELAY_MS = 500;
 const CLOUD_SYNC_DELAY_MS = 350;
@@ -25,6 +26,15 @@ const OPTION_ORDER_MODES = new Set(['ordered-single', 'ordered-multi', 'random-s
 
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[character]));
+const authState = {
+  csrfToken: '',
+  email: '',
+  config: null,
+  registrationId: '',
+  humanToken: '',
+  turnstileWidgetId: null,
+  turnstileLoading: null
+};
 
 const markdownRenderer = typeof window.markdownit === 'function'
   ? window.markdownit({ html: false, breaks: true, linkify: true, typographer: false })
@@ -64,6 +74,85 @@ async function readApiError(response, fallback) {
     return text || fallback;
   } catch (_) {
     return fallback;
+  }
+}
+
+function authenticatedFetch(url, options = {}) {
+  const requestOptions = { credentials: 'same-origin', ...options };
+  const method = String(requestOptions.method || 'GET').toUpperCase();
+  const headers = new Headers(requestOptions.headers || {});
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && authState.csrfToken) {
+    headers.set('X-CSRF-Token', authState.csrfToken);
+  }
+  requestOptions.headers = headers;
+  return fetch(url, requestOptions);
+}
+
+function setAuthStatus(message = '', error = false) {
+  const status = $('auth-status');
+  if (!status) return;
+  status.hidden = !message;
+  status.textContent = message;
+  status.classList.toggle('error', error);
+}
+
+function setAuthBusy(form, busy) {
+  form?.querySelectorAll('button,input').forEach((control) => { control.disabled = busy; });
+}
+
+function updateAuthHeading(mode) {
+  const register = mode === 'register';
+  $('auth-title').textContent = register ? '创建账号' : '登录';
+  $('auth-subtitle').textContent = register ? '验证邮箱后，题库与进度会随账号保存。' : '继续上一次的刷题进度。';
+  $('auth-login-tab').setAttribute('aria-selected', String(!register));
+  $('auth-register-tab').setAttribute('aria-selected', String(register));
+  $('login-form').hidden = register;
+  $('register-form').hidden = !register;
+  $('verification-form').hidden = true;
+  setAuthStatus();
+  if (register) renderHumanVerification();
+}
+
+function loadTurnstile() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (authState.turnstileLoading) return authState.turnstileLoading;
+  authState.turnstileLoading = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve(window.turnstile);
+    script.onerror = () => reject(new Error('人机验证加载失败，请检查网络后重试'));
+    document.head.appendChild(script);
+  });
+  return authState.turnstileLoading;
+}
+
+async function renderHumanVerification() {
+  const container = $('human-verification');
+  if (!container || $('register-form').hidden) return;
+  if (!authState.config?.registrationAvailable || !authState.config?.turnstileSiteKey) {
+    container.textContent = '注册服务尚未配置完成。';
+    return;
+  }
+  try {
+    const turnstile = await loadTurnstile();
+    if (authState.turnstileWidgetId !== null) {
+      turnstile.reset(authState.turnstileWidgetId);
+      return;
+    }
+    container.textContent = '';
+    authState.turnstileWidgetId = turnstile.render(container, {
+      sitekey: authState.config.turnstileSiteKey,
+      theme: 'light',
+      language: 'zh-cn',
+      action: 'register',
+      callback: (token) => { authState.humanToken = token; setAuthStatus(); },
+      'expired-callback': () => { authState.humanToken = ''; },
+      'error-callback': () => { authState.humanToken = ''; setAuthStatus('人机验证加载失败，请刷新后重试。', true); }
+    });
+  } catch (error) {
+    setAuthStatus(error.message || '人机验证加载失败', true);
   }
 }
 
@@ -347,6 +436,172 @@ const state = {
   cloud: { ready: false, saving: false, pending: false, timer: null, revision: 0 }
 };
 
+function clearLocalProfileData() {
+  [
+    BANK_STORAGE_KEY, COMPLETED_KEY, WRONG_KEY, FAVORITE_KEY, AUTO_NEXT_CORRECT_KEY,
+    SHUFFLE_OPTIONS_KEY, MOCK_SHUFFLE_QUESTIONS_KEY, LAST_PRACTICE_KEY, CLOUD_DIRTY_KEY
+  ].forEach((key) => {
+    try { localStorage.removeItem(key); } catch { /* Ignore unavailable local storage. */ }
+  });
+  importedBanks = [];
+  completedSet.clear();
+  wrongSet.clear();
+  favoriteSet.clear();
+  state.session = null;
+  state.resumeBookmark = null;
+  state.autoNextCorrect = false;
+  state.shufflePracticeOptions = false;
+  state.mockShuffleQuestions = true;
+  state.cloud = { ready: false, saving: false, pending: false, timer: null, revision: 0 };
+}
+
+function prepareLocalProfileForAccount(email) {
+  let previous = '';
+  try { previous = localStorage.getItem(ACCOUNT_STORAGE_KEY) || ''; } catch { /* Ignore. */ }
+  const changed = previous !== email;
+  if (previous && previous !== email) clearLocalProfileData();
+  try { localStorage.setItem(ACCOUNT_STORAGE_KEY, email); } catch { /* Ignore. */ }
+  return changed;
+}
+
+function showAuthentication() {
+  document.body.classList.add('auth-pending');
+  $('auth-loading').hidden = true;
+  $('auth-content').hidden = false;
+  updateAuthHeading('login');
+  if (authState.config && !authState.config.secureTransport) {
+    setAuthStatus('当前连接未使用 HTTPS，账号操作已停用。', true);
+  }
+  window.setTimeout(() => $('login-email')?.focus(), 0);
+}
+
+async function acceptAuthentication(result) {
+  authState.csrfToken = String(result.csrfToken || '');
+  authState.email = String(result.user?.email || '');
+  const preferRemote = prepareLocalProfileForAccount(authState.email);
+  $('account-email').textContent = authState.email;
+  document.body.classList.remove('auth-pending');
+  await initialiseProfileState(preferRemote);
+  updateGlobalCounts();
+  if (!location.hash) location.hash = '#/banks'; else renderRoute();
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  setAuthBusy(form, true);
+  setAuthStatus('正在登录…');
+  try {
+    const response = await authenticatedFetch(`${API_BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: $('login-email').value, password: $('login-password').value })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '登录失败');
+    $('login-password').value = '';
+    await acceptAuthentication(result);
+  } catch (error) {
+    setAuthStatus(error.message || '登录失败，请重试', true);
+  } finally {
+    setAuthBusy(form, false);
+  }
+}
+
+async function requestRegistrationCode(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (!authState.config?.registrationAvailable) {
+    setAuthStatus('注册邮件或人机验证尚未配置，请联系站点管理员。', true);
+    return;
+  }
+  if (!authState.humanToken) {
+    setAuthStatus('请先完成人机验证。', true);
+    return;
+  }
+  const password = $('register-password').value;
+  const passwordConfirm = $('register-password-confirm').value;
+  if (password !== passwordConfirm) {
+    setAuthStatus('两次输入的密码不一致。', true);
+    return;
+  }
+  setAuthBusy(form, true);
+  setAuthStatus('正在发送验证码…');
+  try {
+    const response = await authenticatedFetch(`${API_BASE}/api/auth/registration-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: $('register-email').value,
+        password,
+        passwordConfirm,
+        humanToken: authState.humanToken
+      })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '验证码发送失败');
+    authState.registrationId = String(result.registrationId || '');
+    $('verification-email').textContent = $('register-email').value.trim();
+    $('register-form').hidden = true;
+    $('verification-form').hidden = false;
+    $('verification-code').value = '';
+    setAuthStatus(result.message || '验证码已发送。');
+    window.setTimeout(() => $('verification-code').focus(), 0);
+  } catch (error) {
+    authState.humanToken = '';
+    if (window.turnstile && authState.turnstileWidgetId !== null) window.turnstile.reset(authState.turnstileWidgetId);
+    setAuthStatus(error.message || '验证码发送失败，请重试', true);
+  } finally {
+    setAuthBusy(form, false);
+  }
+}
+
+async function submitRegistration(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  setAuthBusy(form, true);
+  setAuthStatus('正在创建账号…');
+  try {
+    const response = await authenticatedFetch(`${API_BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ registrationId: authState.registrationId, code: $('verification-code').value })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '注册失败');
+    $('register-password').value = '';
+    $('register-password-confirm').value = '';
+    await acceptAuthentication(result);
+  } catch (error) {
+    setAuthStatus(error.message || '注册失败，请重试', true);
+  } finally {
+    setAuthBusy(form, false);
+  }
+}
+
+function returnToRegistrationForm() {
+  authState.registrationId = '';
+  authState.humanToken = '';
+  $('verification-form').hidden = true;
+  $('register-form').hidden = false;
+  setAuthStatus();
+  if (window.turnstile && authState.turnstileWidgetId !== null) window.turnstile.reset(authState.turnstileWidgetId);
+}
+
+async function logoutAccount() {
+  if (state.cloud.ready && localStateIsDirty()) await flushCloudState();
+  try {
+    await authenticatedFetch(`${API_BASE}/api/auth/logout`, { method: 'POST', body: '{}' });
+  } catch { /* Local sign-out still protects this browser. */ }
+  authState.csrfToken = '';
+  authState.email = '';
+  authState.registrationId = '';
+  try { localStorage.removeItem(ACCOUNT_STORAGE_KEY); } catch { /* Ignore. */ }
+  clearLocalProfileData();
+  $('account-email').textContent = '';
+  showAuthentication();
+}
+
 function allBanks() { return importedBanks; }
 function bankAllQuestions(bank) { return [...(bank?.questions || []), ...(bank?.savedRelatedQuestions || [])]; }
 function allQuestions() { return allBanks().flatMap((bank) => bankAllQuestions(bank)); }
@@ -458,7 +713,7 @@ async function flushCloudState() {
   state.cloud.saving = true;
   setSyncStatus('正在保存', 'saving');
   try {
-    const response = await fetch(`${API_BASE}/api/state`, {
+    const response = await authenticatedFetch(`${API_BASE}/api/state`, {
       method: 'PUT',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -480,16 +735,16 @@ async function flushCloudState() {
   }
 }
 
-async function initialiseProfileState() {
+async function initialiseProfileState(preferRemote = false) {
   setSyncStatus('连接存储', 'saving');
   try {
-    const response = await fetch(`${API_BASE}/api/state`, { credentials: 'same-origin', cache: 'no-store' });
+    const response = await authenticatedFetch(`${API_BASE}/api/state`, { cache: 'no-store' });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || '读取保存记录失败');
     state.cloud.ready = true;
     state.cloud.revision = Number(result.revision || 0);
     const localHasState = importedBanks.length > 0 || completedSet.size > 0 || wrongSet.size > 0 || favoriteSet.size > 0 || Boolean(state.resumeBookmark) || state.autoNextCorrect;
-    if (result.hasState && !localStateIsDirty()) {
+    if (result.hasState && (preferRemote || !localStateIsDirty())) {
       const migrated = applyProfileSnapshot(result.state);
       if (migrated) {
         setLocalStateDirty(true);
@@ -1355,7 +1610,7 @@ async function generateCurrentQuestionExplanation() {
   responseState.aiConversation = [];
   renderQuestionAiPanel(question, responseState);
   try {
-    const apiResponse = await fetch(`${API_BASE}/api/explanations/stream`, {
+    const apiResponse = await authenticatedFetch(`${API_BASE}/api/explanations/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ questions: [{
@@ -1410,7 +1665,7 @@ async function submitQuestionFollowup(event) {
   input.value = '';
   renderQuestionAiPanel(question, responseState);
   try {
-    const apiResponse = await fetch(`${API_BASE}/api/tutor/stream`, {
+    const apiResponse = await authenticatedFetch(`${API_BASE}/api/tutor/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1478,7 +1733,7 @@ async function generateRelatedQuestions() {
   response.relatedError = '';
   renderRelatedPractice(question, response);
   try {
-    const apiResponse = await fetch(`${API_BASE}/api/related`, {
+    const apiResponse = await authenticatedFetch(`${API_BASE}/api/related`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1711,7 +1966,7 @@ async function generateResultAnalyses() {
         if (state.session === session) renderResultAnalyses(session, wrongItems);
       });
     };
-    const response = await fetch(`${API_BASE}/api/explanations/stream`, {
+    const response = await authenticatedFetch(`${API_BASE}/api/explanations/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ questions })
@@ -1848,7 +2103,7 @@ async function importQuestionFile(file) {
   $('ai-recognition').disabled = true;
   $('local-recognition').disabled = true;
   try {
-    const response = await fetch(`${API_BASE}/api/import`, { method: 'POST', body: form });
+    const response = await authenticatedFetch(`${API_BASE}/api/import`, { method: 'POST', body: form });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || '导入失败');
     const bank = normaliseBank({ ...(result.bank || {}), name: result.bank?.name || file.name.replace(/\.[^.]+$/, ''), filename: file.name, questions: result.questions });
@@ -1946,19 +2201,48 @@ $('question-jump-input').addEventListener('input', (event) => event.currentTarge
 $('question-jump-input').addEventListener('focus', (event) => event.currentTarget.select());
 $('result-ai-generate').addEventListener('click', generateResultAnalyses);
 $('result-ai-skip').addEventListener('click', skipResultAnalyses);
+$('auth-login-tab').addEventListener('click', () => updateAuthHeading('login'));
+$('auth-register-tab').addEventListener('click', () => updateAuthHeading('register'));
+$('login-form').addEventListener('submit', submitLogin);
+$('register-form').addEventListener('submit', requestRegistrationCode);
+$('verification-form').addEventListener('submit', submitRegistration);
+$('verification-back').addEventListener('click', returnToRegistrationForm);
+$('logout-button').addEventListener('click', logoutAccount);
 window.addEventListener('hashchange', renderRoute);
 window.addEventListener('online', () => {
   if (state.cloud.ready) flushCloudState();
-  else initialiseProfileState();
+  else if (authState.email || authState.config?.authRequired === false) initialiseProfileState();
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && state.cloud.ready && localStateIsDirty()) flushCloudState();
 });
 
 async function bootstrapApplication() {
-  await initialiseProfileState();
-  updateGlobalCounts();
-  if (!location.hash) location.hash = '#/banks'; else renderRoute();
+  try {
+    const [configResponse, sessionResponse] = await Promise.all([
+      authenticatedFetch(`${API_BASE}/api/auth/config`, { cache: 'no-store' }),
+      authenticatedFetch(`${API_BASE}/api/auth/session`, { cache: 'no-store' })
+    ]);
+    if (!configResponse.ok || !sessionResponse.ok) throw new Error('账号服务暂时不可用');
+    authState.config = await configResponse.json();
+    const session = await sessionResponse.json();
+    if (session.authenticated) {
+      await acceptAuthentication(session);
+      return;
+    }
+    if (authState.config.authRequired === false) {
+      document.body.classList.remove('auth-pending');
+      await initialiseProfileState();
+      updateGlobalCounts();
+      if (!location.hash) location.hash = '#/banks'; else renderRoute();
+      return;
+    }
+    showAuthentication();
+  } catch (error) {
+    $('auth-loading').hidden = true;
+    $('auth-content').hidden = false;
+    setAuthStatus(error.message || '账号服务暂时不可用，请稍后刷新', true);
+  }
 }
 
 bootstrapApplication();

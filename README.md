@@ -1,6 +1,6 @@
 # 土豆题库
 
-轻量的刷题网站，前端保持无登录界面，后端使用 Python 与 SQLite 持久化题库、完成记录、错题、收藏、练习偏好和最近答题位置。题库文件导入可选择普通识别或 DeepSeek-V4-Flash 固定 JSON 校对。
+轻量的刷题网站，使用邮箱账号、Python 与 SQLite 持久化题库、完成记录、错题、收藏、练习偏好和最近答题位置。新用户注册需要确认密码、Cloudflare Turnstile 人机验证和邮箱验证码；题库文件导入可选择普通识别或 DeepSeek-V4-Flash 固定 JSON 校对。
 
 ## 本地预览
 
@@ -10,17 +10,56 @@ python3 server.py
 
 访问 `http://127.0.0.1:8088`。
 
-首次访问时服务器会通过 HttpOnly Cookie 自动建立匿名设备档案，不需要注册或登录。浏览器本地存储继续作为离线降级；服务器可用时，页面顶部会显示“已保存”，所有改动会自动写入 SQLite。默认数据库位于 `data/quiz.db`，可通过环境变量修改：
+首次访问会显示登录页，新用户完成邮箱验证后可创建账号。会话使用随机 HttpOnly Cookie，密码使用带独立随机盐的 scrypt 强哈希保存，邮箱验证码和会话令牌在数据库中只保存摘要。浏览器本地存储继续作为离线降级；服务器可用时，页面顶部会显示“已保存”，所有改动会自动写入当前账号的 SQLite 档案。默认数据库位于 `data/quiz.db`，可通过环境变量修改：
 
 ```bash
 QUIZ_DB_PATH=/var/lib/quiz-site/quiz.db python3 server.py
 ```
 
-生产环境建议使用 HTTPS，以保护题库内容和匿名档案 Cookie。
+账号模式默认强制 HTTPS；反向代理必须传递 `X-Forwarded-Proto`。首次注册或首次登录时，如果当前浏览器已有旧版匿名题库记录，服务器只会在账号尚无云端记录时迁移一次，不会覆盖该邮箱已有进度。
+
+## 账号与注册配置
+
+登录系统默认开启。生产环境至少配置以下非敏感环境变量：
+
+```text
+TUDOU_AUTH_REQUIRED=1
+TUDOU_AUTH_REQUIRE_HTTPS=1
+TURNSTILE_SITE_KEY=你的站点密钥
+TURNSTILE_EXPECTED_HOSTS=你的域名或公网IP
+SMTP_HOST=smtp.example.com
+SMTP_PORT=465
+SMTP_SECURITY=ssl
+SMTP_USERNAME=noreply@example.com
+SMTP_FROM=noreply@example.com
+```
+
+三个敏感值应通过 systemd credentials 提供，不要提交到 Git：
+
+```text
+/etc/quiz-site/auth_pepper
+/etc/quiz-site/turnstile_secret
+/etc/quiz-site/smtp_password
+```
+
+对应服务配置为：
+
+```ini
+LoadCredential=auth_pepper:/etc/quiz-site/auth_pepper
+LoadCredential=turnstile_secret:/etc/quiz-site/turnstile_secret
+LoadCredential=smtp_password:/etc/quiz-site/smtp_password
+```
+
+`auth_pepper` 应使用密码学安全随机数生成，建议至少 32 字节。注册验证码 10 分钟有效、最多尝试 6 次，获取验证码、校验和登录均按 IP 与邮箱摘要限流。Turnstile Token 会在服务端通过 Cloudflare Siteverify 校验，不能只依赖前端控件。
 
 ## 数据持久化接口
 
-- `GET /api/state`：读取当前匿名档案的保存记录；不存在时自动创建档案。
+- `GET /api/auth/config`：读取公开的账号配置与 Turnstile Site Key。
+- `GET /api/auth/session`：读取当前登录状态与 CSRF Token。
+- `POST /api/auth/registration-code`：校验邮箱、两次密码和人机验证后发送邮箱验证码。
+- `POST /api/auth/register`：验证一次性验证码并创建账号会话。
+- `POST /api/auth/login`、`POST /api/auth/logout`：登录与退出。
+- `GET /api/state`：读取当前登录账号的保存记录。
 - `PUT /api/state`：保存题库、完成记录、错题、收藏、设置和最近练习位置。
 - `GET /api/health`：检查服务、SQLite 和 AI 配置状态。
 - `POST /api/import`：导入并拆分题库文件。
@@ -29,7 +68,7 @@ QUIZ_DB_PATH=/var/lib/quiz-site/quiz.db python3 server.py
 - `POST /api/related`：联网搜索公开资料，并生成带答案、解析和来源链接的相关练习题。
 - `POST /api/explanations`、`POST /api/tutor`：保留的非流式兼容接口。
 
-后续接入统一平台账号时，可由可信反向代理写入用户 ID 请求头，并设置 `TUDOU_TRUSTED_IDENTITY_HEADER`。存储层会自动从匿名设备身份切换为平台身份，前端状态结构无需改动。切勿让公网客户端直接控制该请求头。
+除登录、注册、健康检查与静态文件外，所有业务接口均要求有效会话；写请求还要求 `X-CSRF-Token`。后续接入统一平台账号时，也可由可信反向代理写入用户 ID 请求头并设置 `TUDOU_TRUSTED_IDENTITY_HEADER`。切勿让公网客户端直接控制该请求头。
 
 支持顺序/乱序单选、顺序/乱序多选、错题重练。各页面仅保留操作所需标题、状态和控件，减少重复说明与装饰文字。答题页左上角可收藏或取消收藏当前题目，收藏状态独立保存；错题集与错题练习会读取“答错题目”和“收藏题目”的并集，取消收藏不会移除仍有答错记录的题目。题卡下方可输入本次练习内的题号直接跳转，已作答状态和最近位置会保留。答题模式页面和答题页都提供“打乱选项顺序”勾选项；答题中切换后从下一道尚未展示的题开始生效，当前题及已经浏览的题目保持原有顺序。模拟组卷页可单独勾选是否打乱题目顺序，取消后随机抽取的题目按题库原始相对顺序排列。题目乱序与选项乱序可以独立选择；选项重排后正确答案字母会自动同步映射，这些偏好会随题库和刷题进度一同保存。用户可按题库查看、练习、移出或清空错题集。每个导入文件会保存为一个独立题库文件夹，文件夹内的题目按单选/多选统计和筛选；导入题库可从题库卡片直接删除，删除时同步清理该题库的进度、错题与收藏记录。导入后每道题都会拆成独立题卡和独立选择界面。
 

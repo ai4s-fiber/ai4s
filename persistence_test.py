@@ -14,8 +14,10 @@ class AnonymousProfilePersistenceTests(unittest.TestCase):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.original_database_path = server.DATABASE_PATH
         self.original_identity_header = server.TRUSTED_IDENTITY_HEADER
+        self.original_auth_required = server.AUTH_REQUIRED
         server.DATABASE_PATH = Path(self.temporary_directory.name) / "quiz.db"
         server.TRUSTED_IDENTITY_HEADER = ""
+        server.AUTH_REQUIRED = False
         server.initialise_database()
         self.start_server()
 
@@ -23,6 +25,7 @@ class AnonymousProfilePersistenceTests(unittest.TestCase):
         self.stop_server()
         server.DATABASE_PATH = self.original_database_path
         server.TRUSTED_IDENTITY_HEADER = self.original_identity_header
+        server.AUTH_REQUIRED = self.original_auth_required
         self.temporary_directory.cleanup()
 
     def start_server(self):
