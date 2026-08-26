@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import hashlib
-import hmac
 from html import unescape
 from html.parser import HTMLParser
 import json
@@ -14,16 +13,13 @@ import re
 import secrets
 import shutil
 import sqlite3
-import smtplib
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -50,34 +46,6 @@ DATABASE_PATH = Path(os.environ.get("QUIZ_DB_PATH", str(ROOT / "data" / "quiz.db
 PROFILE_COOKIE_NAME = "tudou_profile_v1"
 PROFILE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 TRUSTED_IDENTITY_HEADER = os.environ.get("TUDOU_TRUSTED_IDENTITY_HEADER", "").strip()
-AUTH_REQUIRED = os.environ.get("TUDOU_AUTH_REQUIRED", "1").strip().lower() not in {"0", "false", "no"}
-AUTH_REQUIRE_HTTPS = os.environ.get("TUDOU_AUTH_REQUIRE_HTTPS", "1").strip().lower() not in {"0", "false", "no"}
-AUTH_SESSION_COOKIE_NAME = "tudou_session_v1"
-AUTH_SESSION_MAX_AGE = int(os.environ.get("AUTH_SESSION_MAX_AGE", str(30 * 24 * 60 * 60)))
-AUTH_CODE_TTL = int(os.environ.get("AUTH_CODE_TTL", "600"))
-AUTH_CODE_MAX_ATTEMPTS = int(os.environ.get("AUTH_CODE_MAX_ATTEMPTS", "6"))
-AUTH_CODE_RESEND_SECONDS = int(os.environ.get("AUTH_CODE_RESEND_SECONDS", "60"))
-AUTH_LOGIN_ATTEMPTS_PER_15_MINUTES = int(os.environ.get("AUTH_LOGIN_ATTEMPTS_PER_15_MINUTES", "12"))
-AUTH_CODE_REQUESTS_PER_HOUR = int(os.environ.get("AUTH_CODE_REQUESTS_PER_HOUR", "6"))
-AUTH_VERIFY_ATTEMPTS_PER_HOUR = int(os.environ.get("AUTH_VERIFY_ATTEMPTS_PER_HOUR", "20"))
-AUTH_SCRYPT_N = int(os.environ.get("AUTH_SCRYPT_N", "32768"))
-AUTH_SCRYPT_R = int(os.environ.get("AUTH_SCRYPT_R", "8"))
-AUTH_SCRYPT_P = int(os.environ.get("AUTH_SCRYPT_P", "3"))
-AUTH_SCRYPT_MAXMEM = int(os.environ.get("AUTH_SCRYPT_MAXMEM", str(128 * 1024 * 1024)))
-TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
-TURNSTILE_SITE_KEY = os.environ.get("TURNSTILE_SITE_KEY", "").strip()
-TURNSTILE_EXPECTED_HOSTS = {
-    host.strip().lower()
-    for host in os.environ.get("TURNSTILE_EXPECTED_HOSTS", "").split(",")
-    if host.strip()
-}
-SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
-SMTP_USERNAME = os.environ.get("SMTP_USERNAME", "").strip()
-SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USERNAME).strip()
-SMTP_SECURITY = os.environ.get("SMTP_SECURITY", "ssl").strip().lower()
-AUTH_RATE_LOCK = threading.Lock()
-AUTH_RATE_RECORDS: dict[str, list[float]] = {}
 MAX_AI_QUESTIONS = int(os.environ.get("MAX_AI_QUESTIONS", "800"))
 MAX_AI_EXPLANATION_QUESTIONS = int(os.environ.get("MAX_AI_EXPLANATION_QUESTIONS", "100"))
 MAX_TUTOR_HISTORY_MESSAGES = int(os.environ.get("MAX_TUTOR_HISTORY_MESSAGES", "12"))
@@ -2231,278 +2199,6 @@ def consume_ai_rate_limit(ip_address: str, bucket: str, hourly_limit: int) -> bo
         return True
 
 
-def load_system_credential(name: str, environment_name: str = "") -> str:
-    """Read a systemd credential without ever exposing it to the browser."""
-    credential_directory = os.environ.get("CREDENTIALS_DIRECTORY", "")
-    if credential_directory:
-        try:
-            return (Path(credential_directory) / name).read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-    return os.environ.get(environment_name or name.upper(), "").strip()
-
-
-def auth_pepper() -> str:
-    return load_system_credential("auth_pepper", "AUTH_PEPPER")
-
-
-def turnstile_secret() -> str:
-    return load_system_credential("turnstile_secret", "TURNSTILE_SECRET")
-
-
-def smtp_password() -> str:
-    return load_system_credential("smtp_password", "SMTP_PASSWORD")
-
-
-def request_is_secure(handler: SimpleHTTPRequestHandler) -> bool:
-    forwarded_protocol = handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
-    if forwarded_protocol:
-        return forwarded_protocol == "https"
-    return bool(getattr(handler.connection, "cipher", None))
-
-
-def registration_is_configured() -> bool:
-    has_smtp_auth = not SMTP_USERNAME or bool(smtp_password())
-    return bool(
-        TURNSTILE_SITE_KEY
-        and turnstile_secret()
-        and SMTP_HOST
-        and SMTP_FROM
-        and has_smtp_auth
-        and auth_pepper()
-    )
-
-
-def normalise_email(value: object) -> str:
-    email = str(value or "").strip()
-    if len(email) > 254 or not re.fullmatch(r"[^\s@]{1,64}@[^\s@]{1,189}", email):
-        raise ValueError("请输入有效的个人邮箱")
-    local, domain = email.rsplit("@", 1)
-    try:
-        domain = domain.encode("idna").decode("ascii")
-    except UnicodeError as error:
-        raise ValueError("请输入有效的个人邮箱") from error
-    if not domain or "." not in domain or domain.startswith(".") or domain.endswith("."):
-        raise ValueError("请输入有效的个人邮箱")
-    return f"{local}@{domain}".lower()
-
-
-def validate_password(value: object) -> str:
-    password = str(value or "")
-    if len(password) < 8:
-        raise ValueError("密码至少需要 8 个字符")
-    if len(password) > 128:
-        raise ValueError("密码不能超过 128 个字符")
-    if "\x00" in password:
-        raise ValueError("密码包含无效字符")
-    return password
-
-
-def _b64encode(value: bytes) -> str:
-    return urlsafe_b64encode(value).decode("ascii").rstrip("=")
-
-
-def _b64decode(value: str) -> bytes:
-    return urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=AUTH_SCRYPT_N,
-        r=AUTH_SCRYPT_R,
-        p=AUTH_SCRYPT_P,
-        dklen=32,
-        maxmem=AUTH_SCRYPT_MAXMEM,
-    )
-    return f"scrypt${AUTH_SCRYPT_N}${AUTH_SCRYPT_R}${AUTH_SCRYPT_P}${_b64encode(salt)}${_b64encode(digest)}"
-
-
-def verify_password(password: str, encoded: str) -> bool:
-    try:
-        algorithm, n_text, r_text, p_text, salt_text, digest_text = encoded.split("$", 5)
-        n, r, p = int(n_text), int(r_text), int(p_text)
-        if algorithm != "scrypt" or n < 16384 or n > 262144 or r < 1 or r > 32 or p < 1 or p > 8:
-            return False
-        expected = _b64decode(digest_text)
-        actual = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=_b64decode(salt_text),
-            n=n,
-            r=r,
-            p=p,
-            dklen=len(expected),
-            maxmem=max(AUTH_SCRYPT_MAXMEM, 128 * n * r * 2),
-        )
-        return hmac.compare_digest(actual, expected)
-    except (ValueError, TypeError, MemoryError):
-        return False
-
-
-def consume_auth_rate_limit(key: str, limit: int, window_seconds: int) -> bool:
-    now = time.time()
-    cutoff = now - window_seconds
-    with AUTH_RATE_LOCK:
-        recent = [stamp for stamp in AUTH_RATE_RECORDS.get(key, []) if stamp >= cutoff]
-        if len(recent) >= limit:
-            AUTH_RATE_RECORDS[key] = recent
-            return False
-        recent.append(now)
-        AUTH_RATE_RECORDS[key] = recent
-        return True
-
-
-def masked_rate_identity(value: str) -> str:
-    pepper = auth_pepper() or "tudou-unconfigured"
-    return hmac.new(pepper.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-
-
-def verify_human_token(token: str, ip_address: str) -> bool:
-    secret = turnstile_secret()
-    if not secret or not token:
-        return False
-    payload = urlencode({
-        "secret": secret,
-        "response": token,
-        "remoteip": ip_address,
-        "idempotency_key": secrets.token_hex(16),
-    }).encode("utf-8")
-    request = Request(
-        TURNSTILE_VERIFY_URL,
-        data=payload,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "TudouQuiz/1.0"},
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=12) as response:
-            result = json.loads(response.read().decode("utf-8"))
-        hostname = str(result.get("hostname") or "").strip().lower()
-        return bool(
-            result.get("success")
-            and str(result.get("action") or "") == "register"
-            and (not TURNSTILE_EXPECTED_HOSTS or hostname in TURNSTILE_EXPECTED_HOSTS)
-        )
-    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, UnicodeError):
-        return False
-
-
-def send_verification_email(email: str, code: str) -> None:
-    if not SMTP_HOST or not SMTP_FROM:
-        raise RuntimeError("邮件服务未配置")
-    message = EmailMessage()
-    message["Subject"] = "土豆题库邮箱验证码"
-    message["From"] = SMTP_FROM
-    message["To"] = email
-    message.set_content(
-        f"你的土豆题库验证码是：{code}\n\n验证码 {max(1, AUTH_CODE_TTL // 60)} 分钟内有效。"
-        "如果不是你本人操作，请忽略这封邮件。\n"
-    )
-    password = smtp_password()
-    if SMTP_SECURITY == "ssl":
-        smtp_client = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15)
-    else:
-        smtp_client = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
-    with smtp_client as client:
-        if SMTP_SECURITY == "starttls":
-            client.starttls()
-        if SMTP_USERNAME:
-            client.login(SMTP_USERNAME, password)
-        client.send_message(message)
-
-
-def auth_code_digest(registration_token: str, code: str) -> str:
-    pepper = auth_pepper()
-    if not pepper:
-        raise RuntimeError("账号安全密钥未配置")
-    return hmac.new(
-        pepper.encode("utf-8"),
-        f"registration-code\0{registration_token}\0{code}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def session_token_hash(token: str) -> str:
-    return hashlib.sha256(f"session\0{token}".encode("utf-8")).hexdigest()
-
-
-def csrf_token_for_session(token: str) -> str:
-    pepper = auth_pepper()
-    if not pepper:
-        return ""
-    return _b64encode(hmac.new(pepper.encode("utf-8"), f"csrf\0{token}".encode("utf-8"), hashlib.sha256).digest())
-
-
-def cookie_value(handler: SimpleHTTPRequestHandler, name: str) -> str:
-    cookie = SimpleCookie()
-    try:
-        cookie.load(handler.headers.get("Cookie", ""))
-    except Exception:
-        return ""
-    return cookie.get(name).value if cookie.get(name) else ""
-
-
-def auth_session_cookie_header(handler: SimpleHTTPRequestHandler, token: str, *, clear: bool = False) -> str:
-    parts = [
-        f"{AUTH_SESSION_COOKIE_NAME}={'' if clear else token}",
-        "Path=/",
-        f"Max-Age={0 if clear else AUTH_SESSION_MAX_AGE}",
-        "HttpOnly",
-        "SameSite=Lax",
-    ]
-    if request_is_secure(handler):
-        parts.append("Secure")
-    return "; ".join(parts)
-
-
-def authenticated_session(handler: SimpleHTTPRequestHandler) -> tuple[sqlite3.Row | None, str]:
-    token = cookie_value(handler, AUTH_SESSION_COOKIE_NAME)
-    if not re.fullmatch(r"[A-Za-z0-9_-]{40,100}", token):
-        return None, ""
-    now = int(time.time())
-    with database_session() as connection:
-        row = connection.execute(
-            """
-            SELECT sessions.user_id, sessions.expires_at, users.email, users.disabled_at
-            FROM auth_sessions AS sessions
-            JOIN users ON users.id = sessions.user_id
-            WHERE sessions.token_hash = ? AND sessions.revoked_at IS NULL
-            """,
-            (session_token_hash(token),),
-        ).fetchone()
-        if row is None or int(row["expires_at"]) <= now or row["disabled_at"] is not None:
-            if row is not None:
-                connection.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (session_token_hash(token),))
-            return None, ""
-        connection.execute(
-            "UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ? AND last_seen_at < ?",
-            (now, session_token_hash(token), now - 300),
-        )
-    return row, token
-
-
-def create_auth_session(connection: sqlite3.Connection, user_id: int, handler: SimpleHTTPRequestHandler) -> str:
-    token = secrets.token_urlsafe(48)
-    now = int(time.time())
-    connection.execute(
-        """
-        INSERT INTO auth_sessions
-            (token_hash, user_id, created_at, last_seen_at, expires_at, user_agent_hash, revoked_at)
-        VALUES (?, ?, ?, ?, ?, ?, NULL)
-        """,
-        (
-            session_token_hash(token),
-            user_id,
-            now,
-            now,
-            now + AUTH_SESSION_MAX_AGE,
-            hashlib.sha256(handler.headers.get("User-Agent", "")[:1000].encode("utf-8")).hexdigest(),
-        ),
-    )
-    return token
-
-
 def database_connection() -> sqlite3.Connection:
     connection = sqlite3.connect(DATABASE_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
@@ -2543,50 +2239,7 @@ def initialise_database() -> None:
                 FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
             );
 
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                email_verified_at INTEGER NOT NULL,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                disabled_at INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS user_profiles (
-                user_id INTEGER PRIMARY KEY,
-                profile_id INTEGER NOT NULL UNIQUE,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-                FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS pending_registrations (
-                token_hash TEXT PRIMARY KEY,
-                email TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                code_hash TEXT NOT NULL,
-                expires_at INTEGER NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                client_hash TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS auth_sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                created_at INTEGER NOT NULL,
-                last_seen_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL,
-                user_agent_hash TEXT NOT NULL,
-                revoked_at INTEGER,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-
             CREATE INDEX IF NOT EXISTS profiles_last_seen_idx ON profiles(last_seen_at);
-            CREATE INDEX IF NOT EXISTS pending_registrations_email_idx ON pending_registrations(email);
-            CREATE INDEX IF NOT EXISTS pending_registrations_expires_idx ON pending_registrations(expires_at);
-            CREATE INDEX IF NOT EXISTS auth_sessions_user_idx ON auth_sessions(user_id);
-            CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx ON auth_sessions(expires_at);
             """
         )
 
@@ -2618,7 +2271,7 @@ def profile_cookie_header(handler: SimpleHTTPRequestHandler, token: str) -> str:
 
 
 def resolve_profile(handler: SimpleHTTPRequestHandler) -> tuple[int, str | None, str]:
-    """Resolve a signed-in user, anonymous profile, or trusted platform identity.
+    """Resolve an anonymous profile, or a future trusted platform identity.
 
     ``TUDOU_TRUSTED_IDENTITY_HEADER`` stays disabled by default.  When the
     surrounding platform is ready, its reverse proxy can replace that header
@@ -2628,12 +2281,7 @@ def resolve_profile(handler: SimpleHTTPRequestHandler) -> tuple[int, str | None,
     identity_kind = "anonymous"
     cookie_token: str | None = None
     identity_value = ""
-    session_row, _ = authenticated_session(handler)
-    authenticated_user_id = int(session_row["user_id"]) if session_row is not None else None
-    if authenticated_user_id is not None:
-        identity_kind = "user"
-        identity_value = str(authenticated_user_id)
-    elif TRUSTED_IDENTITY_HEADER:
+    if TRUSTED_IDENTITY_HEADER:
         trusted_value = handler.headers.get(TRUSTED_IDENTITY_HEADER, "").strip()
         if trusted_value:
             identity_kind = "external"
@@ -2659,78 +2307,9 @@ def resolve_profile(handler: SimpleHTTPRequestHandler) -> tuple[int, str | None,
             "SELECT id FROM profiles WHERE identity_hash = ?",
             (identity_hash,),
         ).fetchone()
-        if row is not None and authenticated_user_id is not None:
-            connection.execute(
-                "INSERT OR IGNORE INTO user_profiles (user_id, profile_id) VALUES (?, ?)",
-                (authenticated_user_id, int(row["id"])),
-            )
     if row is None:
         raise sqlite3.DatabaseError("无法建立存储档案")
     return int(row["id"]), cookie_token, identity_kind
-
-
-def ensure_user_profile(connection: sqlite3.Connection, user_id: int) -> int:
-    existing = connection.execute(
-        "SELECT profile_id FROM user_profiles WHERE user_id = ?",
-        (user_id,),
-    ).fetchone()
-    if existing is not None:
-        return int(existing["profile_id"])
-    now = int(time.time())
-    identity_hash = hashlib.sha256(f"user\0{user_id}".encode("utf-8")).hexdigest()
-    connection.execute(
-        """
-        INSERT INTO profiles (identity_kind, identity_hash, created_at, last_seen_at)
-        VALUES ('user', ?, ?, ?)
-        ON CONFLICT(identity_hash) DO UPDATE SET last_seen_at = excluded.last_seen_at
-        """,
-        (identity_hash, now, now),
-    )
-    profile = connection.execute("SELECT id FROM profiles WHERE identity_hash = ?", (identity_hash,)).fetchone()
-    if profile is None:
-        raise sqlite3.DatabaseError("无法建立用户存储档案")
-    profile_id = int(profile["id"])
-    connection.execute(
-        "INSERT OR IGNORE INTO user_profiles (user_id, profile_id) VALUES (?, ?)",
-        (user_id, profile_id),
-    )
-    return profile_id
-
-
-def migrate_anonymous_profile(connection: sqlite3.Connection, handler: SimpleHTTPRequestHandler, user_id: int) -> bool:
-    """Copy the browser's existing anonymous work once, without overwriting account data."""
-    user_profile_id = ensure_user_profile(connection, user_id)
-    has_user_state = connection.execute(
-        "SELECT 1 FROM profile_states WHERE profile_id = ?",
-        (user_profile_id,),
-    ).fetchone()
-    if has_user_state is not None:
-        return False
-    anonymous_token = cookie_value(handler, PROFILE_COOKIE_NAME)
-    if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", anonymous_token):
-        return False
-    anonymous_hash = hashlib.sha256(f"anonymous\0{anonymous_token}".encode("utf-8")).hexdigest()
-    anonymous_state = connection.execute(
-        """
-        SELECT profile_states.state_json, profile_states.revision, profile_states.updated_at
-        FROM profiles
-        JOIN profile_states ON profile_states.profile_id = profiles.id
-        WHERE profiles.identity_hash = ?
-        """,
-        (anonymous_hash,),
-    ).fetchone()
-    if anonymous_state is None:
-        return False
-    connection.execute(
-        "INSERT INTO profile_states (profile_id, state_json, revision, updated_at) VALUES (?, ?, ?, ?)",
-        (
-            user_profile_id,
-            anonymous_state["state_json"],
-            int(anonymous_state["revision"]),
-            int(anonymous_state["updated_at"]),
-        ),
-    )
-    return True
 
 
 def validate_profile_state(raw_state) -> dict:
@@ -2817,12 +2396,6 @@ class QuizHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write(f"[quiz-site] {self.address_string()} - {fmt % args}\n")
 
-    def end_headers(self) -> None:
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        super().end_headers()
-
     def send_json(self, status: int, payload: dict, headers: dict[str, str] | None = None) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -2870,258 +2443,6 @@ class QuizHandler(SimpleHTTPRequestHandler):
 
     def profile_headers(self, cookie_token: str | None) -> dict[str, str]:
         return {"Set-Cookie": profile_cookie_header(self, cookie_token)} if cookie_token else {}
-
-    def auth_transport_ready(self) -> bool:
-        if AUTH_REQUIRE_HTTPS and not request_is_secure(self):
-            self.send_json(426, {"error": "账号操作仅允许通过 HTTPS 进行"})
-            return False
-        return True
-
-    def require_api_session(self, *, csrf: bool = False) -> tuple[sqlite3.Row | None, str] | None:
-        if not AUTH_REQUIRED:
-            return None, ""
-        row, token = authenticated_session(self)
-        if row is None:
-            self.send_json(401, {"error": "请先登录", "code": "AUTH_REQUIRED"})
-            return None
-        if csrf:
-            supplied = self.headers.get("X-CSRF-Token", "").strip()
-            expected = csrf_token_for_session(token)
-            if not supplied or not expected or not hmac.compare_digest(supplied, expected):
-                self.send_json(403, {"error": "页面验证已失效，请刷新后重试", "code": "CSRF_FAILED"})
-                return None
-        return row, token
-
-    def handle_auth_config(self) -> None:
-        self.send_json(200, {
-            "authRequired": AUTH_REQUIRED,
-            "secureTransport": request_is_secure(self),
-            "registrationAvailable": registration_is_configured(),
-            "turnstileSiteKey": TURNSTILE_SITE_KEY if registration_is_configured() else "",
-            "emailVerification": bool(SMTP_HOST and SMTP_FROM),
-        })
-
-    def handle_auth_session(self) -> None:
-        row, token = authenticated_session(self)
-        if row is None:
-            headers = {}
-            if cookie_value(self, AUTH_SESSION_COOKIE_NAME):
-                headers["Set-Cookie"] = auth_session_cookie_header(self, "", clear=True)
-            self.send_json(200, {"authenticated": False}, headers)
-            return
-        self.send_json(200, {
-            "authenticated": True,
-            "user": {"email": row["email"]},
-            "csrfToken": csrf_token_for_session(token),
-        })
-
-    def handle_registration_code(self) -> None:
-        if not self.auth_transport_ready():
-            return
-        if not registration_is_configured():
-            self.send_json(503, {"error": "注册邮件或人机验证尚未配置，请联系站点管理员"})
-            return
-        try:
-            payload = self.read_json_body(16 * 1024)
-            email = normalise_email(payload.get("email"))
-            password = validate_password(payload.get("password"))
-            if password != str(payload.get("passwordConfirm") or ""):
-                raise ValueError("两次输入的密码不一致")
-            human_token = str(payload.get("humanToken") or "").strip()
-        except OverflowError:
-            self.send_json(413, {"error": "注册请求内容过大"})
-            return
-        except ValueError as error:
-            self.send_json(400, {"error": str(error)})
-            return
-
-        ip_address = client_ip(self)
-        rate_identity = masked_rate_identity(email)
-        if not consume_auth_rate_limit(f"register-ip:{ip_address}", AUTH_CODE_REQUESTS_PER_HOUR, 3600) \
-                or not consume_auth_rate_limit(f"register-email:{rate_identity}", AUTH_CODE_REQUESTS_PER_HOUR, 3600):
-            self.send_json(429, {"error": "验证码请求过于频繁，请稍后再试"})
-            return
-        if not verify_human_token(human_token, ip_address):
-            self.send_json(400, {"error": "人机验证未通过，请重新验证"})
-            return
-
-        password_hash = hash_password(password)
-        registration_token = secrets.token_urlsafe(36)
-        token_hash = hashlib.sha256(registration_token.encode("utf-8")).hexdigest()
-        verification_code = f"{secrets.randbelow(1_000_000):06d}"
-        now = int(time.time())
-        try:
-            with database_session() as connection:
-                connection.execute("DELETE FROM pending_registrations WHERE expires_at <= ?", (now,))
-                recent = connection.execute(
-                    "SELECT created_at FROM pending_registrations WHERE email = ? ORDER BY created_at DESC LIMIT 1",
-                    (email,),
-                ).fetchone()
-                if recent is not None and int(recent["created_at"]) > now - AUTH_CODE_RESEND_SECONDS:
-                    self.send_json(429, {"error": f"请等待 {AUTH_CODE_RESEND_SECONDS} 秒后再获取验证码"})
-                    return
-                exists = connection.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone() is not None
-                connection.execute("DELETE FROM pending_registrations WHERE email = ?", (email,))
-                if not exists:
-                    connection.execute(
-                        """
-                        INSERT INTO pending_registrations
-                            (token_hash, email, password_hash, code_hash, expires_at, attempts, created_at, client_hash)
-                        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-                        """,
-                        (
-                            token_hash,
-                            email,
-                            password_hash,
-                            auth_code_digest(registration_token, verification_code),
-                            now + AUTH_CODE_TTL,
-                            now,
-                            masked_rate_identity(ip_address),
-                        ),
-                    )
-            if not exists:
-                try:
-                    send_verification_email(email, verification_code)
-                except Exception:
-                    with database_session() as connection:
-                        connection.execute("DELETE FROM pending_registrations WHERE token_hash = ?", (token_hash,))
-                    self.send_json(503, {"error": "验证码邮件发送失败，请稍后再试"})
-                    return
-            self.send_json(200, {
-                "sent": True,
-                "registrationId": registration_token,
-                "expiresIn": AUTH_CODE_TTL,
-                "message": "如果该邮箱可以注册，验证码已发送，请检查收件箱和垃圾邮件。",
-            })
-        except sqlite3.Error:
-            self.send_json(500, {"error": "暂时无法创建注册请求"})
-
-    def handle_register(self) -> None:
-        if not self.auth_transport_ready():
-            return
-        if not registration_is_configured():
-            self.send_json(503, {"error": "注册服务尚未配置完成"})
-            return
-        try:
-            payload = self.read_json_body(8 * 1024)
-            registration_token = str(payload.get("registrationId") or "").strip()
-            verification_code = re.sub(r"\s+", "", str(payload.get("code") or ""))
-            if not re.fullmatch(r"[A-Za-z0-9_-]{40,100}", registration_token) or not re.fullmatch(r"\d{6}", verification_code):
-                raise ValueError("请输入邮件中的 6 位验证码")
-        except (OverflowError, ValueError) as error:
-            self.send_json(400, {"error": str(error)})
-            return
-        ip_address = client_ip(self)
-        if not consume_auth_rate_limit(f"verify-ip:{ip_address}", AUTH_VERIFY_ATTEMPTS_PER_HOUR, 3600):
-            self.send_json(429, {"error": "验证码尝试次数过多，请稍后再试"})
-            return
-        token_hash = hashlib.sha256(registration_token.encode("utf-8")).hexdigest()
-        now = int(time.time())
-        try:
-            with database_session() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                pending = connection.execute(
-                    "SELECT * FROM pending_registrations WHERE token_hash = ?",
-                    (token_hash,),
-                ).fetchone()
-                if pending is None or int(pending["expires_at"]) <= now:
-                    connection.execute("DELETE FROM pending_registrations WHERE token_hash = ?", (token_hash,))
-                    self.send_json(400, {"error": "验证码无效或已过期，请重新获取"})
-                    return
-                attempts = int(pending["attempts"]) + 1
-                connection.execute(
-                    "UPDATE pending_registrations SET attempts = ? WHERE token_hash = ?",
-                    (attempts, token_hash),
-                )
-                if attempts > AUTH_CODE_MAX_ATTEMPTS:
-                    connection.execute("DELETE FROM pending_registrations WHERE token_hash = ?", (token_hash,))
-                    self.send_json(400, {"error": "验证码无效或已过期，请重新获取"})
-                    return
-                expected = auth_code_digest(registration_token, verification_code)
-                if not hmac.compare_digest(expected, pending["code_hash"]):
-                    self.send_json(400, {"error": "验证码无效或已过期，请重新输入"})
-                    return
-                if connection.execute("SELECT 1 FROM users WHERE email = ?", (pending["email"],)).fetchone():
-                    connection.execute("DELETE FROM pending_registrations WHERE token_hash = ?", (token_hash,))
-                    self.send_json(400, {"error": "验证码无效或已过期，请重新获取"})
-                    return
-                cursor = connection.execute(
-                    """
-                    INSERT INTO users (email, password_hash, email_verified_at, created_at, updated_at, disabled_at)
-                    VALUES (?, ?, ?, ?, ?, NULL)
-                    """,
-                    (pending["email"], pending["password_hash"], now, now, now),
-                )
-                user_id = int(cursor.lastrowid)
-                migrate_anonymous_profile(connection, self, user_id)
-                session_token = create_auth_session(connection, user_id, self)
-                connection.execute("DELETE FROM pending_registrations WHERE token_hash = ?", (token_hash,))
-            self.send_json(201, {
-                "authenticated": True,
-                "user": {"email": pending["email"]},
-                "csrfToken": csrf_token_for_session(session_token),
-            }, {"Set-Cookie": auth_session_cookie_header(self, session_token)})
-        except sqlite3.IntegrityError:
-            self.send_json(400, {"error": "验证码无效或已过期，请重新获取"})
-        except sqlite3.Error:
-            self.send_json(500, {"error": "注册失败，请稍后再试"})
-
-    def handle_login(self) -> None:
-        if not self.auth_transport_ready():
-            return
-        if not auth_pepper():
-            self.send_json(503, {"error": "账号服务尚未配置完成"})
-            return
-        try:
-            payload = self.read_json_body(8 * 1024)
-            email = normalise_email(payload.get("email"))
-            password = str(payload.get("password") or "")
-            if not password or len(password) > 128:
-                raise ValueError("邮箱或密码不正确")
-        except (OverflowError, ValueError):
-            self.send_json(401, {"error": "邮箱或密码不正确"})
-            return
-        ip_address = client_ip(self)
-        rate_identity = masked_rate_identity(email)
-        if not consume_auth_rate_limit(f"login-ip:{ip_address}", AUTH_LOGIN_ATTEMPTS_PER_15_MINUTES, 900) \
-                or not consume_auth_rate_limit(f"login-email:{rate_identity}", AUTH_LOGIN_ATTEMPTS_PER_15_MINUTES, 900):
-            self.send_json(429, {"error": "登录尝试过多，请 15 分钟后再试"})
-            return
-        try:
-            with database_session() as connection:
-                user = connection.execute(
-                    "SELECT id, email, password_hash FROM users WHERE email = ? AND disabled_at IS NULL",
-                    (email,),
-                ).fetchone()
-            valid = verify_password(password, user["password_hash"] if user is not None else hash_password("invalid-login-password"))
-            if user is None or not valid:
-                self.send_json(401, {"error": "邮箱或密码不正确"})
-                return
-            with database_session() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                migrate_anonymous_profile(connection, self, int(user["id"]))
-                session_token = create_auth_session(connection, int(user["id"]), self)
-                connection.execute(
-                    "DELETE FROM auth_sessions WHERE user_id = ? AND expires_at <= ?",
-                    (int(user["id"]), int(time.time())),
-                )
-            self.send_json(200, {
-                "authenticated": True,
-                "user": {"email": user["email"]},
-                "csrfToken": csrf_token_for_session(session_token),
-            }, {"Set-Cookie": auth_session_cookie_header(self, session_token)})
-        except sqlite3.Error:
-            self.send_json(500, {"error": "暂时无法登录，请稍后再试"})
-
-    def handle_logout(self) -> None:
-        session = self.require_api_session(csrf=True)
-        if session is None:
-            return
-        _, token = session
-        if token:
-            with database_session() as connection:
-                connection.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (session_token_hash(token),))
-        self.send_json(200, {"loggedOut": True}, {"Set-Cookie": auth_session_cookie_header(self, "", clear=True)})
 
     def handle_get_profile_state(self) -> None:
         try:
@@ -3194,15 +2515,7 @@ class QuizHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path == "/api/auth/config":
-            self.handle_auth_config()
-            return
-        if path == "/api/auth/session":
-            self.handle_auth_session()
-            return
         if path == "/api/state":
-            if AUTH_REQUIRED and self.require_api_session() is None:
-                return
             self.handle_get_profile_state()
             return
         if path == "/api/health":
@@ -3221,8 +2534,6 @@ class QuizHandler(SimpleHTTPRequestHandler):
     def do_PUT(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/api/state":
-            if AUTH_REQUIRED and self.require_api_session(csrf=True) is None:
-                return
             self.handle_put_profile_state()
             return
         self.send_json(404, {"error": "接口不存在"})
@@ -3456,20 +2767,6 @@ class QuizHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path == "/api/auth/registration-code":
-            self.handle_registration_code()
-            return
-        if path == "/api/auth/register":
-            self.handle_register()
-            return
-        if path == "/api/auth/login":
-            self.handle_login()
-            return
-        if path == "/api/auth/logout":
-            self.handle_logout()
-            return
-        if AUTH_REQUIRED and self.require_api_session(csrf=True) is None:
-            return
         if path == "/api/explanations/stream":
             self.handle_streamed_explanations()
             return

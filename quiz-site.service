@@ -11,19 +11,6 @@ StateDirectory=quiz-site
 StateDirectoryMode=0700
 UMask=0077
 Environment=QUIZ_DB_PATH=/var/lib/quiz-site/quiz.db
-Environment=TUDOU_AUTH_REQUIRED=1
-Environment=TUDOU_AUTH_REQUIRE_HTTPS=1
-# Configure these before installing the unit:
-# Environment=TURNSTILE_SITE_KEY=replace-me
-# Environment=TURNSTILE_EXPECTED_HOSTS=quiz.example.com
-# Environment=SMTP_HOST=smtp.example.com
-# Environment=SMTP_PORT=465
-# Environment=SMTP_SECURITY=ssl
-# Environment=SMTP_USERNAME=noreply@example.com
-# Environment=SMTP_FROM=noreply@example.com
-# LoadCredential=auth_pepper:/etc/quiz-site/auth_pepper
-# LoadCredential=turnstile_secret:/etc/quiz-site/turnstile_secret
-# LoadCredential=smtp_password:/etc/quiz-site/smtp_password
 Environment=DEEPSEEK_MODEL=deepseek-v4-flash
 Environment=DEEPSEEK_BASE_URL=https://api.deepseek.com
 Environment=AI_IMPORTS_PER_HOUR=8
